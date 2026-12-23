@@ -159,6 +159,13 @@ try await restored.connect()
 
 If the process remains alive, call `resumeFromApplicationBackground()` after foregrounding.
 
+For unexpected exits, supply an `ETSessionCheckpointSink` to `connect(checkpointSink:)`.
+The session saves a snapshot on connection and awaits one incremental update before
+each outbound packet, including resizes and keepalives. Store the snapshot and ordered
+updates together, separately from the passkey. On restore, call `checkpoint.apply(update)`
+for each subsequent update. Return `false` from `append` to request a fresh snapshot.
+Keep writes short because the session waits for them before sending.
+
 Recovery rejection for an existing session emits `ETConnectionState.sessionEnded`, matching the official ET client. Initial key rejection remains an error. Session end does not distinguish shell exit from server-side session loss.
 
 ## Testing

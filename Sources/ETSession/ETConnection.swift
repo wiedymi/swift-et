@@ -91,6 +91,7 @@ actor ETConnection {
     private var pendingTransport: (any Transport)?
     private var reader: BackedReader?
     private var writer: BackedWriter?
+    private var checkpointSink: (any ETSessionCheckpointSink)?
     private var generation: UInt64 = 0
     private var readTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
@@ -141,10 +142,11 @@ actor ETConnection {
         }
     }
 
-    func connect(initialPayload: Et_InitialPayload) async throws {
+    func connect(initialPayload: Et_InitialPayload, checkpointSink: (any ETSessionCheckpointSink)? = nil) async throws {
         guard !isClosed else { throw ETClientError.connectionClosed }
         guard state == .idle else { return }
 
+        self.checkpointSink = checkpointSink
         updateState(.connecting)
         let newTransport = await transportFactory.makeTransport()
         pendingTransport = newTransport
@@ -187,6 +189,7 @@ actor ETConnection {
                     bufferedBytes: framingBuffer
                 )
             }
+            await saveCheckpoint()
             guard !isClosed else { throw ETClientError.connectionClosed }
             pendingTransport = nil
             activate(newTransport)
@@ -231,6 +234,19 @@ actor ETConnection {
         )
     }
 
+    private func saveCheckpoint() async {
+        guard let checkpointSink, let snapshot = try? await checkpoint(), !isClosed else { return }
+        await checkpointSink.save(snapshot)
+    }
+
+    private func recordWrite(_ writer: BackedWriter) async {
+        guard let checkpointSink, let reader, !isClosed else { return }
+        let change = await writer.checkpointUpdate()
+        let update = await ETSessionCheckpoint.Update(reader: reader.checkpoint(), change: change)
+        guard !isClosed else { return }
+        if !(await checkpointSink.append(update)) { await saveCheckpoint() }
+    }
+
     func prepareForApplicationBackground() async throws -> ETSessionCheckpoint {
         guard !isClosed, reader != nil, writer != nil else {
             throw ETClientError.connectionClosed
@@ -247,7 +263,12 @@ actor ETConnection {
         guard isApplicationSuspended else { return }
         isApplicationSuspended = false
         if state == .connected {
+            // Size replay may have been paused when this transport recovered.
+            // Let the session finish it in order with other transport events.
+            stateContinuation.yield(.connected)
             startHeartbeat(generation: generation)
+        } else if state == .reconnecting {
+            reconnectBackoffTask?.cancel()
         }
     }
 
@@ -516,6 +537,9 @@ actor ETConnection {
             do {
                 let writeGeneration = generation
                 let write = try await writer.write(pending.packet)
+                // Retain the exact ciphertext before the peer can advance. If
+                // the connection drops first, normal catchup sends it once.
+                if write.state != .skipped { await recordWrite(writer) }
                 switch write.state {
                 case .success:
                     if writeGeneration == generation,
@@ -625,6 +649,7 @@ actor ETConnection {
                 reader: reader,
                 writer: writer
             )
+            await saveCheckpoint()
             guard !isClosed, state == .reconnecting else {
                 throw ETClientError.connectionClosed
             }

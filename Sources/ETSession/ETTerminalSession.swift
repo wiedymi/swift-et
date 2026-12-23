@@ -33,6 +33,7 @@ public actor ETTerminalSession {
     private var isClosed = false
     private var desiredTerminalDimensions: ETTerminalDimensions?
     private var sentTerminalDimensions: ETTerminalDimensions?
+    private var resizeTask: Task<Void, any Error>?
 
     /// Creates a session from credentials acquired out of band.
     public init(
@@ -232,7 +233,10 @@ public actor ETTerminalSession {
     }
 
     /// Bootstraps when necessary and connects the terminal session.
-    public func connect(initialDimensions: ETTerminalDimensions? = nil) async throws {
+    public func connect(
+        initialDimensions: ETTerminalDimensions? = nil,
+        checkpointSink: (any ETSessionCheckpointSink)? = nil
+    ) async throws {
         guard !isClosed else { throw ETClientError.connectionClosed }
         guard !isConnecting else { throw ETClientError.connectionInProgress }
         guard !hasConnected else { return }
@@ -251,7 +255,7 @@ public actor ETTerminalSession {
             portForwardHandler = handler
             startPacketForwarding(connection: connection, handler: handler)
             try await handler.start(forwardTunnels: forwardTunnels)
-            try await connection.connect(initialPayload: initialPayload)
+            try await connection.connect(initialPayload: initialPayload, checkpointSink: checkpointSink)
             try await sendPendingTerminalDimensions(using: connection)
             hasConnected = true
             isConnecting = false
@@ -323,12 +327,10 @@ public actor ETTerminalSession {
         return try await connection.prepareForApplicationBackground()
     }
 
-    /// Resumes client writes and heartbeat monitoring after foreground activation.
+    /// Resumes writes and heartbeat monitoring. A live session reports connected
+    /// again after replaying a resize that was interrupted by suspension.
     public func resumeFromApplicationBackground() async {
-        guard let connection else { return }
-        await connection.resumeFromApplicationBackground()
-        guard hasConnected else { return }
-        try? await sendPendingTerminalDimensions(using: connection)
+        await connection?.resumeFromApplicationBackground()
     }
 
     /// Closes the terminal session and finishes its streams.
@@ -339,6 +341,7 @@ public actor ETTerminalSession {
         packetTask = nil
         stateTask?.cancel()
         stateTask = nil
+        resizeTask?.cancel()
         await portForwardHandler?.close()
         portForwardHandler = nil
         await connection?.close()
@@ -413,11 +416,25 @@ public actor ETTerminalSession {
     }
 
     private func sendPendingTerminalDimensions(using connection: ETConnection) async throws {
-        while let desiredTerminalDimensions,
-              desiredTerminalDimensions != sentTerminalDimensions {
-            try await connection.send(desiredTerminalDimensions.packet())
-            sentTerminalDimensions = desiredTerminalDimensions
+        // A resize and the connected event can both arrive during the same
+        // write. Wait for one sender so neither publishes the size twice.
+        if let resizeTask { return try await resizeTask.value }
+        guard desiredTerminalDimensions != sentTerminalDimensions else { return }
+        let task = Task {
+            defer { resizeTask = nil }
+            while let size = desiredTerminalDimensions, size != sentTerminalDimensions {
+                try Task.checkCancellation()
+                sentTerminalDimensions = size
+                do {
+                    try await connection.send(size.packet())
+                } catch {
+                    sentTerminalDimensions = nil
+                    throw error
+                }
+            }
         }
+        resizeTask = task
+        try await task.value
     }
 
     private func startPacketForwarding(
@@ -455,7 +472,9 @@ public actor ETTerminalSession {
     }
 
     private func emitState(_ state: ETConnectionState) {
-        guard currentState != state else { return }
+        // Foreground readiness lets consumers finish work that was suspended
+        // after the original connected event, without closing a healthy socket.
+        guard currentState != state || state == .connected else { return }
         currentState = state
         stateContinuation.yield(state)
     }

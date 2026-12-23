@@ -185,4 +185,14 @@ public actor BackedWriter {
             serializedBackupPackets: backupBuffer.map { $0.serialized() }
         )
     }
+
+    /// Only the newest ciphertext is needed to advance an existing checkpoint.
+    package func checkpointUpdate() -> (BackedWriterCheckpoint, Int) {
+        let latest = BackedWriterCheckpoint(
+            nonce: crypto.checkpointNonce,
+            sequenceNumber: sequenceNumber,
+            serializedBackupPackets: backupBuffer.suffix(1).map { $0.serialized() }
+        )
+        return (latest, backupBuffer.count)
+    }
 }

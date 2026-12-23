@@ -245,6 +245,7 @@ final class ETClientTests: XCTestCase {
 
         let connectTask = Task { try await session.connect() }
         await gate.waitUntilPaused()
+        try await eventually { await states.values().count >= 2 }
         let statesDuringBootstrap = await states.values()
         XCTAssertEqual(statesDuringBootstrap.prefix(2), [.idle, .bootstrapping])
         await gate.release()
@@ -370,6 +371,165 @@ final class ETClientTests: XCTestCase {
             }
         }
         await restored.close()
+    }
+
+    func testRecordedStateSurvivesResizeReconnectInputAndKeepAliveWithoutBackgrounding() async throws {
+        let server = FakeETServer()
+        let recorder = CheckpointRecorder()
+        let session = try makeSession(server: server, keepAliveInterval: .milliseconds(40))
+        try await session.connect(
+            initialDimensions: ETTerminalDimensions(rows: 24, columns: 80),
+            checkpointSink: recorder
+        )
+        try await session.resize(rows: 40, cols: 100)
+        await server.disconnectClient()
+        try await eventually { await server.snapshot().reconnectClientSequences.count == 1 }
+        let input = Data("first".utf8)
+        try await session.send(input)
+        let count = await server.snapshot().keepAliveCount
+        try await eventually { await server.snapshot().keepAliveCount > count }
+        await session.close()
+
+        let recorded = await recorder.checkpoint
+        let checkpoint = try XCTUnwrap(recorded)
+        let restored = try ETTerminalSession(
+            endpoint: TransportEndpoint(host: "in-memory", port: 2022),
+            clientID: "test-client",
+            passkey: key,
+            checkpoint: checkpoint,
+            transportFactory: InMemoryTransportFactory(server: server),
+            configuration: ETConnectionConfiguration(keepAliveInterval: .seconds(10))
+        )
+        try await restored.connect(checkpointSink: recorder)
+        let second = Data("second".utf8)
+        try await restored.send(second)
+        try await eventually { await server.snapshot().terminalInput == [input, second] }
+        let snapshot = await server.snapshot()
+        XCTAssertEqual(snapshot.initialPayloads.count, 1)
+        XCTAssertEqual(snapshot.reconnectClientSequences.count, 2)
+        XCTAssertEqual(snapshot.terminalSizes, [
+            TerminalSize(rows: 24, columns: 80),
+            TerminalSize(rows: 40, columns: 100),
+            TerminalSize(rows: 40, columns: 100),
+        ])
+        let failures = await recorder.failures
+        XCTAssertEqual(failures, 0)
+        await restored.close()
+    }
+
+    func testInterruptedWriteIsSavedBeforeDeliveryAndReplayedExactlyOnce() async throws {
+        let server = FakeETServer()
+        let gate = TestPauseGate()
+        let recorder = CheckpointRecorder(gate: gate)
+        let session = try makeSession(server: server, keepAliveInterval: .seconds(10))
+        try await session.connect(checkpointSink: recorder)
+        let input = Data("interrupted".utf8)
+        let send = Task { try await session.send(input) }
+        await gate.waitUntilPaused()
+        let before = await server.snapshot()
+        XCTAssertTrue(before.terminalInput.isEmpty)
+        let recorded = await recorder.checkpoint
+        await session.close()
+        await gate.release()
+        _ = await send.result
+
+        let restored = try ETTerminalSession(
+            endpoint: TransportEndpoint(host: "in-memory", port: 2022),
+            clientID: "test-client",
+            passkey: key,
+            checkpoint: XCTUnwrap(recorded),
+            transportFactory: InMemoryTransportFactory(server: server),
+            configuration: ETConnectionConfiguration(keepAliveInterval: .seconds(10))
+        )
+        try await restored.connect()
+        let next = Data("next".utf8)
+        try await restored.send(next)
+        let after = await server.snapshot()
+        XCTAssertEqual(after.terminalInput, [input, next])
+        await restored.close()
+    }
+
+    func testCheckpointChangesAreOrderedAndCompactionKeepsOriginalCiphertext() async throws {
+        let server = FakeETServer()
+        let session = try makeSession(server: server, keepAliveInterval: .seconds(10))
+        let recorder = CheckpointRecorder()
+        try await session.connect(checkpointSink: recorder)
+        let initial = try await session.checkpoint()
+        try await session.send(Data("one".utf8))
+        let first = try await session.checkpoint()
+        try await session.send(Data("two".utf8))
+        let updates = await recorder.updates
+        XCTAssertEqual(updates.count, 2)
+        var replay = initial
+        let last = try XCTUnwrap(updates.last)
+        XCTAssertThrowsError(try replay.apply(last))
+        try replay.apply(XCTUnwrap(updates.first))
+        XCTAssertEqual(replay.writer, first.writer)
+        XCTAssertThrowsError(try replay.apply(XCTUnwrap(updates.first)))
+        try replay.apply(last)
+        let second = try await session.checkpoint()
+        XCTAssertEqual(replay.writer, second.writer)
+
+        await recorder.requestCompaction()
+        try await session.send(Data("three".utf8))
+        let recorded = await recorder.checkpoint
+        let current = try await session.checkpoint()
+        XCTAssertEqual(recorded?.writer, current.writer)
+        let saved = await recorder.snapshots
+        XCTAssertEqual(saved, 2)
+        await session.close()
+    }
+
+    func testForegroundPublishesConnectionRecoveredWhileWritesWerePaused() async throws {
+        let server = FakeETServer()
+        let session = try makeSession(server: server, keepAliveInterval: .seconds(10))
+        let states = StateCollector()
+        let stateTask = Task {
+            for await state in session.stateChanges { await states.append(state) }
+        }
+        defer { stateTask.cancel() }
+        try await session.connect(initialDimensions: ETTerminalDimensions(rows: 24, columns: 80))
+        try await eventually { await states.values().last == .connected }
+        _ = try await session.prepareForApplicationBackground()
+        await server.disconnectClient()
+        try await eventually { await server.snapshot().reconnectClientSequences.count == 1 }
+        // A failed size write during suspension must not swallow the connected event.
+        try await eventually { await states.values().last == .reconnecting }
+        await session.resumeFromApplicationBackground()
+        try await eventually { await states.values().last == .connected }
+        let snapshot = await server.snapshot()
+        XCTAssertEqual(snapshot.terminalSizes.count, 2)
+        XCTAssertEqual(snapshot.connectionCount, 2)
+        await session.close()
+    }
+
+    func testForegroundFlushesSuspendedResizeWithoutReconnecting() async throws {
+        let server = FakeETServer()
+        let session = try makeSession(server: server)
+        let states = StateCollector()
+        let task = Task {
+            for await state in session.stateChanges { await states.append(state) }
+        }
+        defer { task.cancel() }
+        try await session.connect(initialDimensions: ETTerminalDimensions(rows: 24, columns: 80))
+        try await eventually { await states.values().last == .connected }
+        _ = try await session.prepareForApplicationBackground()
+        do {
+            try await session.resize(rows: 40, cols: 100)
+            XCTFail("Expected resize to be paused")
+        } catch {
+            XCTAssertEqual(error as? ETClientError, .applicationSuspended)
+        }
+        await session.resumeFromApplicationBackground()
+        await session.resumeFromApplicationBackground()
+        try await eventually { await states.values().filter { $0 == .connected }.count == 2 }
+        let snapshot = await server.snapshot()
+        XCTAssertEqual(snapshot.connectionCount, 1)
+        XCTAssertEqual(snapshot.terminalSizes, [
+            TerminalSize(rows: 24, columns: 80),
+            TerminalSize(rows: 40, columns: 100),
+        ])
+        await session.close()
     }
 
     func testBackgroundCheckpointPausesWritesUntilForegroundResume() async throws {
@@ -1015,6 +1175,8 @@ final class ETClientTests: XCTestCase {
 
     private func eventually(
         timeout: Duration = .seconds(2),
+        file: StaticString = #filePath,
+        line: UInt = #line,
         condition: @escaping @Sendable () async -> Bool
     ) async throws {
         let clock = ContinuousClock()
@@ -1023,7 +1185,7 @@ final class ETClientTests: XCTestCase {
             if await condition() { return }
             try await Task.sleep(for: .milliseconds(2))
         }
-        XCTFail("Condition was not satisfied before timeout")
+        XCTFail("Condition was not satisfied before timeout", file: file, line: line)
     }
 
     private func eventuallyValue<Value: Sendable>(
@@ -1082,6 +1244,40 @@ private actor OutputCollector {
 
     func values() -> [Data] {
         collected
+    }
+}
+
+private actor CheckpointRecorder: ETSessionCheckpointSink {
+    private let gate: TestPauseGate?
+    private(set) var checkpoint: ETSessionCheckpoint?
+    private(set) var updates: [ETSessionCheckpoint.Update] = []
+    private(set) var failures = 0
+    private(set) var snapshots = 0
+    private var needsCompaction = false
+
+    init(gate: TestPauseGate? = nil) { self.gate = gate }
+
+    func requestCompaction() { needsCompaction = true }
+
+    func save(_ checkpoint: ETSessionCheckpoint) {
+        self.checkpoint = checkpoint
+        snapshots += 1
+        needsCompaction = false
+    }
+
+    func append(_ update: ETSessionCheckpoint.Update) async -> Bool {
+        guard !needsCompaction else { return false }
+        do {
+            let data = try PropertyListEncoder().encode(update)
+            let decoded = try PropertyListDecoder().decode(ETSessionCheckpoint.Update.self, from: data)
+            try checkpoint?.apply(decoded)
+            updates.append(decoded)
+            await gate?.pause()
+            return true
+        } catch {
+            failures += 1
+            return false
+        }
     }
 }
 

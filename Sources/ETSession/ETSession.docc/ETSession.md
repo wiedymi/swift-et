@@ -20,7 +20,7 @@ update cell and pixel dimensions with
 when its owner is finished.
 
 When the terminal grid is already known, pass ``ETTerminalDimensions`` to
-``ETTerminalSession/connect(initialDimensions:)``. The session sends those dimensions before
+``ETTerminalSession/connect(initialDimensions:checkpointSink:)``. The session sends those dimensions before
 publishing its connected state, so a shell or TUI started by the state observer cannot race a
 zero-sized remote PTY. A resize received while connection is in progress replaces the initial
 value, and the latest successfully sent dimensions are replayed after transport recovery.
@@ -32,6 +32,12 @@ After transport loss, the session emits ``ETConnectionState/disconnected`` immed
 original retained ciphertext, preserving nonce synchronization and packet order. Call
 ``ETTerminalSession/notifyNetworkPathChanged()`` after a platform path-change notification to
 force a connected transport through recovery or cancel the current reconnect backoff.
+
+For recovery after an unexpected process exit, pass an ``ETSessionCheckpointSink``
+when connecting. Save each full checkpoint atomically and append subsequent updates in order.
+Restore the last snapshot and apply each complete update with ``ETSessionCheckpoint/apply(_:)``.
+The sink runs before packet delivery, so keep writes short. Return `false` from
+`append` to replace the log with a new snapshot. Keep the passkey in a separate credential store.
 
 For process relaunch recovery, persist the opaque ``ETSessionCheckpoint`` returned by
 ``ETTerminalSession/prepareForApplicationBackground()`` while storing the passkey separately
